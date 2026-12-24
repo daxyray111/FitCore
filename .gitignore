@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+fitcore-live.db
+fitcore-live.db-*

@@ -1,0 +1,13 @@
+# FitCore Gym System
+Needs Python 3.8+. Nothing to install.
+
+    python server.py      (Mac/Linux: python3 server.py)
+
+Open http://localhost:8000 and sign in with **admin / admin123**. Change the password in Settings.
+
+- `server.py` - backend API and SQLite database (`fitcore.db`, created on first run)
+- `static/` - frontend
+- Uses today's date. The dashboard refreshes every 5 seconds.
+- Delete `fitcore-live.db` to reset the sample data.
+
+It listens on this computer only. Before putting it online, add HTTPS and login rate limiting.

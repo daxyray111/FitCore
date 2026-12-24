@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""FitCore Gym System. Run: python server.py  ->  http://localhost:8000"""
+import csv, hashlib, hmac, io, json, os, random, secrets, sqlite3, datetime as dt
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(ROOT, "fitcore-live.db")
+SESSIONS = {}
+
+# name: (label, [(column, label, type, options)])   type: text|number|date|select|member
+def f(c, l, t="text", o=None): return (c, l, t, o)
+PLANS = "@plans"  # options are read from the database
+RES = {
+ "members": ("Members", [f("code","Member ID","auto"), f("name","Name"), f("phone","Phone"), f("plan","Plan","select",PLANS), f("joined","Joined","date"), f("expires","Expires","date")]),
+ "trainers": ("Trainers", [f("name","Name"), f("specialty","Specialty"), f("phone","Phone"), f("joined","Joined","date")]),
+ "plans": ("Membership Plans", [f("name","Plan"), f("price","Price (₱)","number"), f("months","Months","number"), f("perks","Perks")]),
+ "programs": ("Workout Plans", [f("name","Program"), f("weeks","Weeks","number"), f("level","Level","select",["All Levels","Beginner","Intermediate","Advanced"])]),
+ "enrolments": ("Enrolments", [f("member_id","Member","member"), f("program","Program","select","@programs"), f("start","Start date","date")]),
+ "payments": ("Payments", [f("member_id","Member","member"), f("amount","Amount (₱)","number"), f("date","Date","date"), f("method","Method","select",["Cash","GCash","Card","Bank"]), f("status","Status","select",["Paid","Pending"])]),
+ "equipment": ("Equipment", [f("name","Equipment"), f("units","Units","number"), f("unit_label","Unit label","select",["Units","Sets"]), f("status","Status","select",["Available","In Use","Maintenance"])]),
+ "classes": ("Class Schedule", [f("name","Class"), f("day","Day","select",["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]), f("time","Time (HH:MM)"), f("trainer","Trainer"), f("slots","Slots","number")]),
+ "attendance": ("Attendance", [f("member_id","Member","member"), f("date","Date","date"), f("time","Time (HH:MM)")]),
+}
+
+def db():
+    c = sqlite3.connect(DB, timeout=10); c.row_factory = sqlite3.Row; return c
+
+def q(c, sql, *a): return [dict(r) for r in c.execute(sql, a)]
+def one(c, sql, *a): return c.execute(sql, a).fetchone()[0]
+
+def today(c): return dt.date.today()
+
+def schema(c):
+    opts = lambda o: [r["name"] for r in q(c, f"SELECT name FROM {o[1:]} ORDER BY id")] if isinstance(o, str) else o
+    return {n: (label, [(k, l, t, opts(o)) for k, l, t, o in cols]) for n, (label, cols) in RES.items()}
+
+def programs(c, rows):
+    """Member count and average progress come from enrolments."""
+    t = today(c)
+    for p in rows:
+        starts = [dt.date.fromisoformat(r["start"]) for r in q(c, "SELECT start FROM enrolments WHERE program=?", p["name"])]
+        done = [min(1, max(0, (t-d).days) / max(1, p["weeks"]*7)) for d in starts]
+        p["members"] = len(starts); p["progress"] = round(100*sum(done)/len(done)) if done else 0
+    return rows
+
+def live(c):
+    t = today(c); cap = int(one(c, "SELECT value FROM settings WHERE key='max_capacity'"))
+    here = one(c, "SELECT COUNT(DISTINCT member_id) FROM attendance WHERE date=?", t.isoformat())
+    hours = {r["h"]: r["n"] for r in q(c, "SELECT CAST(substr(time,1,2) AS INTEGER) h, COUNT(*) n FROM attendance WHERE date>=? GROUP BY h", (t-dt.timedelta(30)).isoformat())}
+    fmt = lambda h: f"{h % 12 or 12} {'AM' if h % 24 < 12 else 'PM'}"
+    start = max(range(22), key=lambda h: sum(hours.get(h+i, 0) for i in range(3)))
+    return {"capacity": min(100, round(here*100/max(1, cap))), "peak": f"{fmt(start)} - {fmt(start+3)}" if hours else "No check-ins yet"}
+
+def add_months(d, n):
+    y, m = divmod(d.year*12 + d.month - 1 + n, 12)
+    last = (dt.date(y + (m == 11), (m+1) % 12 + 1, 1) - dt.timedelta(1)).day
+    return dt.date(y, m+1, min(d.day, last))
+
+def hash_pw(p, salt=None):
+    salt = salt or secrets.token_hex(16)
+    return salt + "$" + hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), 200_000).hex()
+
+def check_pw(p, h): return hmac.compare_digest(hash_pw(p, h.split("$")[0]), h)
+
+def init():
+    if os.path.exists(DB): return
+    random.seed(7); c = db(); T = dt.date.today(); D = dt.timedelta; M = T.replace(day=1)
+    ago = lambda n: (T - D(n)).isoformat()
+    c.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+    c.execute("CREATE TABLE users(username TEXT PRIMARY KEY, name TEXT, password TEXT)")
+    for n, (_, cols) in RES.items():
+        defs = ", ".join(f"{k} {'INTEGER' if t in ('number','member') else 'TEXT'}" for k, _, t, _ in cols)
+        c.execute(f"CREATE TABLE {n}(id INTEGER PRIMARY KEY AUTOINCREMENT, {defs})")
+    c.execute("ALTER TABLE members ADD last_activity TEXT")
+    c.execute("INSERT INTO users VALUES('admin','Spencer',?)", (hash_pw("admin123"),))
+    c.executemany("INSERT INTO settings VALUES(?,?)", {"gym_name":"FitCore","max_capacity":"440"}.items())
+    def ins(t, *v):
+        cols = [x[0] for x in RES[t][1]] + (["last_activity"] if t == "members" else [])
+        return c.execute(f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join('?'*len(cols))})", v).lastrowid
+    for p in [("Monthly",1500,1,"Gym floor access"),("Quarterly",4000,3,"Gym + 4 classes a month"),("Annual",14000,12,"All access + trainer consult")]: ins("plans", *p)
+    first = "Juan Ana Mark Liza Paolo Bea Carlo Nina Miguel Joy Ramon Ella Kevin Grace Noel Iris".split()
+    last = "Garcia Cruz Bautista Ramos Mendoza Torres Flores Villanueva Aquino Castro Navarro Tan".split()
+    ids = []
+    for code, name, plan, j, e, a in [("FC-1024","John Dela Cruz","Annual",ago(31),ago(-183),"4"),("FC-1019","Maria Santos","Quarterly",ago(64),ago(-89),"3"),
+                                      ("FC-0987","Alex Reyes","Monthly",ago(82),ago(-7),"2"),("FC-0976","Sarah Lim","Annual",ago(125),ago(-240),"1")]:
+        ids.append(ins("members", code, name, "0917 000 0000", plan, j, e, f"{T} 0{a}"))
+    num = 0
+    for i in range(1244):   # 139 joined this month -> +12.5%
+        num += 1
+        while num in (976, 987, 1019, 1024): num += 1
+        j = M + D(random.randrange(T.day)) if i >= 1105 else M - D(random.randrange(1, 500))
+        ids.append(ins("members", f"FC-{num:04d}", f"{random.choice(first)} {random.choice(last)}", f"09{random.randrange(10**9):09d}",
+                       random.choice(PLANS), j.isoformat(), (T + D(random.randrange(-20, 300))).isoformat(), ""))
+    for i in range(24):
+        j = M if i >= 22 else M - D(30 + i*20)
+        ins("trainers", f"{random.choice(first)} {random.choice(last)}", random.choice(["Strength","Cardio","Yoga","CrossFit","Boxing"]), "0918 000 0000", j.isoformat())
+    for p in [("Strength Program",12,"Advanced",86,67),("Fat Loss Program",8,"All Levels",24,36),("Muscle Gain",12,"Intermediate",72,60),("Beginner Fitness",4,"Beginner",45,13)]:
+        ins("programs", *p[:3])
+        for m in random.sample(ids, p[3]): ins("enrolments", m, p[0], ago(p[4]))
+    for e in [("Treadmill",12,"Units","Available"),("Bench Press",8,"Units","Available"),("Squat Rack",6,"Units","In Use"),("Dumbbells 5-50kg",4,"Sets","Available"),("Leg Press",4,"Units","Maintenance"),("Cable Machine",6,"Units","In Use")]: ins("equipment", *e)
+    for n, d, t in [("HIIT","Monday","07:00"),("Yoga","Tuesday","09:00"),("Spin","Wednesday","18:00"),("Boxing","Thursday","17:00"),("Zumba","Friday","18:30"),("CrossFit","Saturday","08:00")]:
+        ins("classes", n, d, t, q(c, "SELECT name FROM trainers ORDER BY RANDOM() LIMIT 1")[0]["name"], 20)
+    for month, total in zip([add_months(M, -i) for i in range(5, -1, -1)], [345000,302000,368000,258000,355566,386500]):
+        def day(): return month.replace(day=random.randint(1, T.day if month == M else 28)).isoformat()
+        while total:
+            amt = min(total, random.choice([1500,1500,4000,14000]))
+            ins("payments", random.choice(ids), amt, day(), random.choice(["Cash","GCash","Card"]), "Paid"); total -= amt
+    for amt in [14000,14000,4000,4000,1500,1500,1500,1500,300]: ins("payments", random.choice(ids), amt, T.isoformat(), "Bank", "Pending")
+    for d, n in [(T - D(1), 289), (T, 342)]:
+        for m in random.sample(ids, n): ins("attendance", m, d.isoformat(), f"{random.choice([6,7,9,12,15,17,17,17,18,18,18,19,19,19] if d < T else range(min(6, dt.datetime.now().hour), dt.datetime.now().hour+1)):02d}:{random.randrange(60) if d < T else 0:02d}")
+    c.commit(); c.close()
+
+def status(exp, t):
+    days = (dt.date.fromisoformat(exp) - t).days
+    return "Expired" if days < 0 else "Expiring" if days <= 14 else "Active"
+
+def pct(a, b): return round((a-b)*100/b, 1) if b else 0
+
+def dashboard(c, months):
+    t = today(c); start = t.replace(day=1); ym = t.isoformat()[:7]
+    total = one(c, "SELECT COUNT(*) FROM members"); new = one(c, "SELECT COUNT(*) FROM members WHERE joined>=?", start.isoformat())
+    act = lambda d: one(c, "SELECT COUNT(DISTINCT member_id) FROM attendance WHERE date=?", d.isoformat())
+    paid = lambda m, s="Paid": one(c, "SELECT COALESCE(SUM(amount),0) FROM payments WHERE substr(date,1,7)=? AND status=?", m, s)
+    tr = one(c, "SELECT COUNT(*) FROM trainers"); ntr = one(c, "SELECT COUNT(*) FROM trainers WHERE joined>=?", start.isoformat())
+    rev = [{"label": add_months(start, -i).strftime("%b"), "value": paid(add_months(start, -i).isoformat()[:7])} for i in range(months-1, -1, -1)]
+    mem = q(c, "SELECT * FROM members ORDER BY last_activity DESC, id DESC LIMIT 4")
+    for m in mem: m["status"] = status(m["expires"], t)
+    return {"date": t.isoformat(),
+      "stats": {"members":[total, pct(total, total-new)], "active":[act(t), pct(act(t), act(t-dt.timedelta(1)))],
+                "revenue":[paid(ym), pct(paid(ym), paid(add_months(start,-1).isoformat()[:7]))], "trainers":[tr, pct(tr, tr-ntr), ntr]},
+      "members": mem, "programs": programs(c, q(c, "SELECT * FROM programs ORDER BY id LIMIT 4")), "live": live(c), "equipment": q(c, "SELECT * FROM equipment ORDER BY id LIMIT 6"),
+      "units": [one(c, "SELECT COALESCE(SUM(units),0) FROM equipment WHERE status='Available'"), one(c, "SELECT COALESCE(SUM(units),0) FROM equipment")],
+      "revenue": rev, "pending": paid(ym, "Pending")}
+
+def listing(c, name, search, page, size=12):
+    cols = RES[name][1]; join = ""; sel = "x.*"; keys = [f"x.{k}" for k, _, t, _ in cols if t != "member"]
+    if any(t == "member" for _, _, t, _ in cols):
+        join = "LEFT JOIN members m ON m.id=x.member_id"; sel += ", m.name AS member_name, m.code AS member_code"; keys += ["m.name", "m.code"]
+    where = " OR ".join(f"{k} LIKE ?" for k in keys); args = [f"%{search}%"] * len(keys)
+    order = "x.date DESC, x.id DESC" if name in ("payments", "attendance") else "x.id DESC" if name in ("members", "enrolments") else "x.id"
+    total = one(c, f"SELECT COUNT(*) FROM {name} x {join} WHERE {where}", *args)
+    rows = q(c, f"SELECT {sel} FROM {name} x {join} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?", *args, size, (page-1)*size)
+    if name == "members":
+        for r in rows: r["status"] = status(r["expires"], today(c))
+    if name == "programs": programs(c, rows)
+    return {"rows": rows, "total": total, "size": size}
+
+def validate(c, name, body):
+    out = {}
+    for k, label, t, opts in schema(c)[name][1]:
+        if t == "auto": continue
+        v = str(body.get(k, "")).strip()
+        if not v and k not in ("phone", "perks"): raise ValueError(f"{label} is required")
+        try:
+            if t in ("number", "member"): v = int(v); assert v >= 0
+            if t == "date": dt.date.fromisoformat(v)
+            if t == "select": assert v in opts
+            if t == "member": assert one(c, "SELECT COUNT(*) FROM members WHERE id=?", v)
+        except (ValueError, AssertionError): raise ValueError(f"Invalid {label}")
+        if k == "time":
+            try: v = dt.datetime.strptime(v, "%H:%M").strftime("%H:%M")
+            except ValueError: raise ValueError("Time must be HH:MM")
+        out[k] = v
+    return out
+
+def save(c, name, body, rid=None):
+    v = validate(c, name, body); t = today(c); old = None
+    if name in ("plans", "programs") and one(c, f"SELECT COUNT(*) FROM {name} WHERE name=? AND id!=?", v["name"], rid or 0): raise ValueError("That name is already used")
+    if name == "enrolments" and one(c, "SELECT COUNT(*) FROM enrolments WHERE member_id=? AND program=? AND id!=?", v["member_id"], v["program"], rid or 0): raise ValueError("Member is already in that program")
+    if rid:
+        rows = q(c, f"SELECT * FROM {name} WHERE id=?", rid)
+        if not rows: raise ValueError("Record not found")
+        old = rows[0]
+        c.execute(f"UPDATE {name} SET {','.join(k+'=?' for k in v)} WHERE id=?", (*v.values(), rid))
+        if name == "plans": c.execute("UPDATE members SET plan=? WHERE plan=?", (v["name"], old["name"]))
+        if name == "programs": c.execute("UPDATE enrolments SET program=? WHERE program=?", (v["name"], old["name"]))
+    else:
+        if name == "members":
+            n = one(c, "SELECT COALESCE(MAX(CAST(substr(code,4) AS INTEGER)),0)+1 FROM members")
+            v["code"] = f"FC-{n:04d}"; v["last_activity"] = f"{t} {dt.datetime.now():%H:%M:%S}"
+        if name == "attendance":
+            exp = one(c, "SELECT expires FROM members WHERE id=?", v["member_id"])
+            if status(exp, t) == "Expired": raise ValueError("Membership expired. Record a payment first.")
+            c.execute("UPDATE members SET last_activity=? WHERE id=?", (f"{v['date']} {v['time']}", v["member_id"]))
+        rid = c.execute(f"INSERT INTO {name}({','.join(v)}) VALUES({','.join('?'*len(v))})", tuple(v.values())).lastrowid
+    # A payment that becomes Paid and covers the plan price renews the membership.
+    if name == "payments" and v["status"] == "Paid" and (not old or old["status"] != "Paid"):
+        m = q(c, "SELECT m.expires, p.price, p.months FROM members m JOIN plans p ON p.name=m.plan WHERE m.id=?", v["member_id"])
+        if m and v["amount"] >= m[0]["price"]:
+            base = max(dt.date.fromisoformat(m[0]["expires"]), t)
+            c.execute("UPDATE members SET expires=? WHERE id=?", (add_months(base, m[0]["months"]).isoformat(), v["member_id"]))
+    return rid
+
+class H(BaseHTTPRequestHandler):
+    def send(self, code, data, ctype="application/json", headers=()):
+        body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.send_response(code)
+        for k, v in [("Content-Type", ctype), ("Content-Length", str(len(body))), *headers]: self.send_header(k, v)
+        self.end_headers(); self.wfile.write(body)
+
+    def token(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "sid": return v
+
+    def handle_any(self):
+        u = urlparse(self.path); p = u.path.strip("/").split("/"); qs = {k: v[0] for k, v in parse_qs(u.query).items()}; m = self.command
+        if p[0] != "api":
+            name = {"": "index.html", "app.js": "app.js", "style.css": "style.css"}.get(u.path.strip("/"))
+            if not name: return self.send(404, {"error": "Not found"})
+            ctype = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[name.split(".")[-1]]
+            with open(os.path.join(ROOT, "static", name), "rb") as fh: return self.send(200, fh.read(), ctype + "; charset=utf-8")
+        body = {}
+        if m in ("POST", "PUT"):
+            if "application/json" not in self.headers.get("Content-Type", ""): return self.send(415, {"error": "JSON only"})
+            body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 100_000)) or b"{}")
+        c = db()
+        try:
+            route = p[1] if len(p) > 1 else ""; rid = int(p[2]) if len(p) > 2 and p[2].isdigit() else None
+            if route == "login" and m == "POST":
+                r = q(c, "SELECT * FROM users WHERE username=?", str(body.get("username", "")))
+                if not r or not check_pw(str(body.get("password", "")), r[0]["password"]): return self.send(401, {"error": "Wrong username or password"})
+                sid = secrets.token_urlsafe(32); SESSIONS[sid] = r[0]["username"]
+                return self.send(200, {"ok": 1}, headers=[("Set-Cookie", f"sid={sid}; HttpOnly; SameSite=Strict; Path=/")])
+            user = SESSIONS.get(self.token())
+            if not user: return self.send(401, {"error": "Please sign in"})
+            if route == "logout": SESSIONS.pop(self.token(), None); return self.send(200, {"ok": 1})
+            if route == "me":
+                return self.send(200, {"name": one(c, "SELECT name FROM users WHERE username=?", user), "schema": schema(c), "live": live(c),
+                    "settings": {r["key"]: r["value"] for r in q(c, "SELECT * FROM settings")}, "today": today(c).isoformat()})
+            if route == "dashboard": return self.send(200, dashboard(c, 12 if qs.get("months") == "12" else 6))
+            if route == "alerts":
+                t = today(c)
+                a = [f"{r['name']} expires {r['expires']}" for r in q(c, "SELECT name,expires FROM members WHERE expires BETWEEN ? AND ? ORDER BY expires LIMIT 8", t.isoformat(), (t+dt.timedelta(14)).isoformat())]
+                a = [f"{r['name']} is under maintenance" for r in q(c, "SELECT name FROM equipment WHERE status='Maintenance'")] + a
+                return self.send(200, a)
+            if route == "search":
+                s = qs.get("q", "")
+                return self.send(200, [{"page": n, "label": r["name"], "type": RES[n][0]} for n in ("members", "plans", "equipment", "trainers") for r in listing(c, n, s, 1, 4)["rows"]] if s else [])
+            if route == "reports":
+                return self.send(200, {"Members by plan": q(c, "SELECT plan AS label, COUNT(*) AS value FROM members GROUP BY plan"),
+                    "Revenue by month (₱)": q(c, "SELECT substr(date,1,7) AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1 ORDER BY 1 DESC LIMIT 12"),
+                    "Payments by method (₱)": q(c, "SELECT method AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1"),
+                    "Check-ins by day": q(c, "SELECT date AS label, COUNT(*) AS value FROM attendance GROUP BY 1 ORDER BY 1 DESC LIMIT 7")})
+            if route == "export" and len(p) > 2 and p[2] in RES:
+                rows = listing(c, p[2], "", 1, 10**6)["rows"]; out = io.StringIO()
+                if rows:
+                    w = csv.writer(out); w.writerow(rows[0].keys())
+                    for r in rows: w.writerow(["'"+x if isinstance(x, str) and x[:1] in "=+-@" else x for x in r.values()])
+                return self.send(200, out.getvalue().encode("utf-8-sig"), "text/csv", [("Content-Disposition", f"attachment; filename={p[2]}.csv")])
+            if route == "settings" and m == "PUT":
+                for k in ("gym_name", "max_capacity"):
+                    if k not in body: continue
+                    v = str(body[k]).strip()
+                    if k == "max_capacity" and not (v.isdigit() and int(v) > 0): raise ValueError("Capacity must be a number above 0")
+                    c.execute("UPDATE settings SET value=? WHERE key=?", (v, k))
+                if body.get("password"):
+                    if len(body["password"]) < 8: raise ValueError("Password needs 8+ characters")
+                    c.execute("UPDATE users SET password=? WHERE username=?", (hash_pw(body["password"]), user))
+                c.commit(); return self.send(200, {"ok": 1})
+            if route in RES:
+                if m == "GET": return self.send(200, listing(c, route, qs.get("q", ""), max(1, int(qs.get("page", 1)))))
+                if m == "POST" or (m == "PUT" and rid):
+                    rid = save(c, route, body, rid if m == "PUT" else None); c.commit(); return self.send(200, {"id": rid})
+                if m == "DELETE" and rid:
+                    if route == "members":
+                        for t in ("payments", "attendance", "enrolments"): c.execute(f"DELETE FROM {t} WHERE member_id=?", (rid,))
+                    if route == "plans" and one(c, "SELECT COUNT(*) FROM members WHERE plan=(SELECT name FROM plans WHERE id=?)", rid): raise ValueError("Members are on this plan. Move them first.")
+                    if route == "programs": c.execute("DELETE FROM enrolments WHERE program=(SELECT name FROM programs WHERE id=?)", (rid,))
+                    c.execute(f"DELETE FROM {route} WHERE id=?", (rid,)); c.commit(); return self.send(200, {"ok": 1})
+            self.send(404, {"error": "Not found"})
+        except ValueError as e: self.send(400, {"error": str(e)})
+        finally: c.close()
+
+    do_GET = do_POST = do_PUT = do_DELETE = handle_any
+    def log_message(self, *a): pass
+
+if __name__ == "__main__":
+    init(); port = int(os.environ.get("PORT", 8000))
+    print(f"FitCore running at http://localhost:{port}  (login: admin / admin123)")
+    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
