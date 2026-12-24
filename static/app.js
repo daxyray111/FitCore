@@ -28,7 +28,7 @@ async function api(path,method='GET',body){
   return d;
 }
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(t.t);t.t=setTimeout(()=>t.style.display='none',3000)}
-const initials=n=>esc(n.split(' ').map(w=>w[0]).slice(0,2).join(''));
+const initials=n=>esc(n.split(' ').map(w=>[...w][0]).slice(0,2).join(''));
 const av=n=>`<span class="av">${initials(n)}</span>`;
 const st=s=>`<span class="st ${s}">${s=='Expiring'?'● ':''}${s}</span>`;
 

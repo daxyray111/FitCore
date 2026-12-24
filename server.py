@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """FitCore Gym System. Run: python server.py  ->  http://localhost:8000"""
-import contextlib, csv, hashlib, hmac, io, json, os, random, re, secrets, sqlite3, sys, threading, time, traceback, datetime as dt
+import contextlib, csv, hashlib, hmac, io, json, os, random, re, secrets, sqlite3, sys, threading, time, traceback, unicodedata, datetime as dt
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -80,14 +80,30 @@ def add_months(d, n):
     last = (dt.date(y + (m == 11), (m+1) % 12 + 1, 1) - dt.timedelta(1)).day
     return dt.date(y, m+1, min(d.day, last))
 
+def norm(s):
+    """Phones send the same emoji or accent in different ways (a heart with or without U+FE0F). Treat them as one."""
+    return unicodedata.normalize("NFC", s).replace("\ufe0f", "")
+
+def clean_username(s): return norm(s).strip().lower()
+
+def valid_username(s):
+    # Letters, emoji, symbols and spaces are all fine. Control characters, line breaks and broken code points are not.
+    return 3 <= len(s) <= 30 and not any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in s)
+
+USERNAME_RULE = "3-30 characters; letters, emoji, spaces and symbols are all allowed"
+
 def hash_pw(p, salt=None):
     salt = salt or secrets.token_hex(16)
-    return salt + "$" + hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), 200_000).hex()
+    return salt + "$" + hashlib.pbkdf2_hmac("sha256", norm(p).encode(), salt.encode(), 200_000).hex()
 
-def check_pw(p, h): return hmac.compare_digest(hash_pw(p, h.split("$")[0]), h)
+def check_pw(p, h):
+    salt = h.split("$")[0]
+    if hmac.compare_digest(hash_pw(p, salt), h): return True
+    # Hashes saved before passwords were normalized used the text exactly as typed.
+    return norm(p) != p and hmac.compare_digest(salt + "$" + hashlib.pbkdf2_hmac("sha256", p.encode(), salt.encode(), 200_000).hex(), h)
 
 def admin_username():
-    return os.environ.get("ADMIN_USERNAME", "").strip().lower() or "admin"
+    return clean_username(os.environ.get("ADMIN_USERNAME", "")) or "admin"
 
 def initialized():
     if not PG: return os.path.exists(DB)
@@ -176,6 +192,30 @@ def migrate_sqlite():
         c.execute("ALTER TABLE users ADD approved INTEGER NOT NULL DEFAULT 1"); c.commit()
     c.close()
 
+def sync_admin_profile():
+    """Applies a new or changed ADMIN_USERNAME or ADMIN_NAME on start to the first admin account."""
+    want = {"username": clean_username(os.environ.get("ADMIN_USERNAME", "")), "name": os.environ.get("ADMIN_NAME", "").strip()}
+    if want["username"] and not valid_username(want["username"]):
+        print(f"ADMIN_USERNAME not applied: it must be {USERNAME_RULE}.", flush=True); want["username"] = ""
+    c = db()
+    try:
+        for col, value in want.items():
+            key = f"admin_{col}_seen"
+            seen = q(c, "SELECT value FROM settings WHERE key=?", key)
+            if not value or (seen and seen[0]["value"] == value): continue
+            # The account set by an earlier ADMIN_USERNAME, else the one created on first start.
+            last = q(c, "SELECT value FROM settings WHERE key='admin_username_seen'")
+            admin = (q(c, "SELECT username FROM users WHERE username=?", last[0]["value"]) if last else []) or q(c, "SELECT username FROM users WHERE rowid=1")
+            taken = col == "username" and one(c, "SELECT COUNT(*) FROM users WHERE username=?", value)
+            if not taken:
+                if not admin: print(f"ADMIN_{col.upper()} not applied: the first admin account no longer exists.", flush=True); continue
+                c.execute(f"UPDATE users SET {col}=? WHERE username=?", (value, admin[0]["username"]))
+                print(f"Admin {col} set from ADMIN_{col.upper()}", flush=True)
+            c.execute("DELETE FROM settings WHERE key=?", (key,))
+            c.execute("INSERT INTO settings VALUES(?,?)", (key, value))
+        c.commit()
+    finally: c.close()
+
 def sync_admin_password():
     """Applies a new or changed ADMIN_PASSWORD on start. An unchanged one leaves a password set in Settings alone."""
     pw = os.environ.get("ADMIN_PASSWORD")
@@ -194,9 +234,9 @@ def sync_admin_password():
 
 def signup(c, body):
     name, user, pw = (str(body.get(k, "")) for k in ("name", "username", "password"))
-    name, user = name.strip(), user.strip().lower()
+    name, user = name.strip(), clean_username(user)
     if not 1 <= len(name) <= 60: raise ValueError("Enter your full name")
-    if not re.fullmatch(r"[a-z0-9_.]{3,30}", user): raise ValueError("Username: 3-30 letters, numbers, dots or underscores")
+    if not valid_username(user): raise ValueError(f"Username: {USERNAME_RULE}")
     if not pw: raise ValueError("Enter a password")
     if one(c, "SELECT COUNT(*) FROM users WHERE lower(username)=?", user): raise ValueError("That username is taken")
     if one(c, "SELECT COUNT(*) FROM users WHERE approved=0") >= 20: raise ValueError("Too many requests waiting. Ask an admin.")
@@ -338,7 +378,7 @@ class H(BaseHTTPRequestHandler):
             if route == "login" and m == "POST":
                 ip = self.client(); recent = [t for t in FAILS.get(ip, []) if time.time() - t < 300]
                 if len(recent) >= 5: return self.send(429, {"error": "Too many attempts. Wait 5 minutes."})
-                r = q(c, "SELECT * FROM users WHERE username=?", str(body.get("username", "")).strip().lower())
+                r = q(c, "SELECT * FROM users WHERE username=?", clean_username(str(body.get("username", ""))))
                 if not r or not check_pw(str(body.get("password", "")), r[0]["password"]): FAILS[ip] = recent + [time.time()]; return self.send(401, {"error": "Wrong username or password"})
                 if not r[0]["approved"]: return self.send(403, {"error": "Your account is waiting for admin approval"})
                 sid = secrets.token_urlsafe(32); SESSIONS[sid] = (r[0]["username"], time.time() + SESSION_SECONDS); FAILS.pop(ip, None)
@@ -349,7 +389,7 @@ class H(BaseHTTPRequestHandler):
             if route == "logout": SESSIONS.pop(self.token(), None); return self.send(200, {"ok": 1})
             if route == "me":
                 return self.send(200, {"name": one(c, "SELECT name FROM users WHERE username=?", user), "schema": schema(c), "live": live(c),
-                    "settings": {r["key"]: r["value"] for r in q(c, "SELECT * FROM settings") if r["key"] != "admin_password_seen"}, "today": today(c).isoformat()})
+                    "settings": {r["key"]: r["value"] for r in q(c, "SELECT * FROM settings") if not r["key"].startswith("admin_")}, "today": today(c).isoformat()})
             if route == "users":
                 if m == "GET": return self.send(200, q(c, "SELECT rowid AS id, username, name, approved, username=? AS you FROM users ORDER BY rowid", user))
                 target = q(c, "SELECT username FROM users WHERE rowid=?", rid or 0)
@@ -420,10 +460,11 @@ if __name__ == "__main__":
     if HOSTED and first_start and not (PG and os.path.exists(DB)):
         if not PG and not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"): sys.exit("Attach a Railway volume first, or your data will be lost on every deploy.")
         if not os.environ.get("ADMIN_PASSWORD"): sys.exit("Set the ADMIN_PASSWORD variable before the first start.")
-    if first_start and not (PG and os.path.exists(DB)) and not re.fullmatch(r"[a-z0-9_.]{3,30}", admin_username()):
-        sys.exit("ADMIN_USERNAME must be 3-30 letters, numbers, dots or underscores.")
+    if first_start and not (PG and os.path.exists(DB)) and not valid_username(admin_username()):
+        sys.exit(f"ADMIN_USERNAME must be {USERNAME_RULE}.")
     init()
     if not PG: migrate_sqlite()
+    sync_admin_profile()
     sync_admin_password()
     port = int(os.environ.get("PORT", 8000))
     print(f"FitCore running on port {port}", flush=True)

@@ -16,8 +16,8 @@ Sign in with your ADMIN_USERNAME (default **admin**) and the password from step 
 ## Variables
 | Name | Meaning |
 |---|---|
-| ADMIN_USERNAME | Admin sign-in name, used on first start only (default `admin`) |
-| ADMIN_NAME | Name shown on screen, used on first start only |
+| ADMIN_USERNAME | Admin sign-in name (default `admin`). 3-30 characters, emoji and symbols allowed. A new or changed value is applied on the next start |
+| ADMIN_NAME | Name shown on screen. A new or changed value is applied on the next start |
 | ADMIN_PASSWORD | Admin password. A new or changed value is applied on the next start |
 | TZ | Your gym's time zone, so "today" is correct |
 | DEMO_DATA | `0` starts empty (plans only). Leave it out to get the sample gym |
