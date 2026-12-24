@@ -5,7 +5,9 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-# On Railway the database lives on the attached volume so it survives redeploys.
+# With DATABASE_URL set, data lives in Postgres. Otherwise it is a SQLite file (on the volume when hosted).
+PG = os.environ.get("DATABASE_URL", "")
+if PG: import psycopg
 HOSTED = "RAILWAY_ENVIRONMENT" in os.environ
 DB = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or os.environ.get("DATA_DIR") or ROOT, "fitcore-live.db")
 SESSIONS = {}        # token -> (username, expiry)
@@ -28,11 +30,27 @@ RES = {
  "attendance": ("Attendance", [f("member_id","Member","member"), f("date","Date","date"), f("time","Time (HH:MM)")]),
 }
 
-def db():
-    c = sqlite3.connect(DB, timeout=10); c.row_factory = sqlite3.Row; return c
+class Postgres:
+    """Lets the queries below, written for SQLite, run on Postgres."""
+    def __init__(self): self.conn = psycopg.connect(PG, connect_timeout=10)
+    def execute(self, sql, args=()):
+        # SQLite's LIKE ignores case and has no escape character; match that.
+        return self.conn.execute(sql.replace("?", "%s").replace("LIKE %s", "ILIKE %s ESCAPE ''"), args)
+    def commit(self): self.conn.commit()
+    def close(self): self.conn.close()
 
-def q(c, sql, *a): return [dict(r) for r in c.execute(sql, a)]
+def db():
+    if PG: return Postgres()
+    return sqlite3.connect(DB, timeout=10)
+
+def q(c, sql, *a):
+    cur = c.execute(sql, a); cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
 def one(c, sql, *a): return c.execute(sql, a).fetchone()[0]
+def insert(c, sql, args):
+    """Runs an INSERT and returns the new row's id."""
+    if PG: return c.execute(sql + " RETURNING id", args).fetchone()[0]
+    return c.execute(sql, args).lastrowid
 
 def today(c): return dt.date.today()
 
@@ -71,21 +89,51 @@ def check_pw(p, h): return hmac.compare_digest(hash_pw(p, h.split("$")[0]), h)
 def admin_username():
     return os.environ.get("ADMIN_USERNAME", "").strip().lower() or "admin"
 
-def init():
-    if os.path.exists(DB): return
-    random.seed(7); c = db(); T = dt.date.today(); D = dt.timedelta; M = T.replace(day=1)
-    ago = lambda n: (T - D(n)).isoformat()
+def initialized():
+    if not PG: return os.path.exists(DB)
+    c = db()
+    try: return one(c, "SELECT to_regclass('users')") is not None
+    finally: c.close()
+
+def create_tables(c):
+    auto = "SERIAL" if PG else "INTEGER"
     c.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
-    c.execute("CREATE TABLE users(username TEXT PRIMARY KEY, name TEXT, password TEXT)")
+    # SQLite gives users a rowid on its own; Postgres needs the column.
+    c.execute(f"CREATE TABLE users({'rowid SERIAL, ' if PG else ''}username TEXT PRIMARY KEY, name TEXT, password TEXT{', approved INTEGER NOT NULL DEFAULT 1' if PG else ''})")
     for n, (_, cols) in RES.items():
         defs = ", ".join(f"{k} {'INTEGER' if t in ('number','member') else 'TEXT'}" for k, _, t, _ in cols)
-        c.execute(f"CREATE TABLE {n}(id INTEGER PRIMARY KEY AUTOINCREMENT, {defs})")
+        c.execute(f"CREATE TABLE {n}(id {auto} PRIMARY KEY{'' if PG else ' AUTOINCREMENT'}, {defs})")
     c.execute("ALTER TABLE members ADD last_activity TEXT")
+
+def import_sqlite():
+    """Copies an existing SQLite file into an empty Postgres, all or nothing. The file is left as it was."""
+    migrate_sqlite()
+    old = sqlite3.connect(DB); c = db()
+    try:
+        create_tables(c)
+        for t in ("settings", "users", *RES):
+            cur = old.execute(f"SELECT {'rowid AS rowid, ' if t == 'users' else ''}* FROM {t}")
+            cols = [d[0] for d in cur.description]
+            with c.conn.cursor() as out:
+                out.executemany(f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join(['%s']*len(cols))})", cur.fetchall())
+            if t != "settings":  # new rows must continue after the copied ids
+                key = "rowid" if t == "users" else "id"
+                c.execute(f"SELECT setval(pg_get_serial_sequence('{t}', '{key}'), COALESCE(MAX({key}), 0) + 1, false) FROM {t}")
+        c.commit()
+        print(f"Copied existing data from {DB} into Postgres", flush=True)
+    finally: old.close(); c.close()
+
+def init():
+    if initialized(): return
+    if PG and os.path.exists(DB): return import_sqlite()
+    random.seed(7); c = db(); T = dt.date.today(); D = dt.timedelta; M = T.replace(day=1)
+    ago = lambda n: (T - D(n)).isoformat()
+    create_tables(c)
     c.execute("INSERT INTO users(username,name,password) VALUES(?,?,?)", (admin_username(), os.environ.get("ADMIN_NAME", "").strip() or "Spencer", hash_pw(os.environ.get("ADMIN_PASSWORD") or "admin123")))
-    c.executemany("INSERT INTO settings VALUES(?,?)", {"gym_name":"FitCore","max_capacity":"440"}.items())
+    for kv in {"gym_name":"FitCore","max_capacity":"440"}.items(): c.execute("INSERT INTO settings VALUES(?,?)", kv)
     def ins(t, *v):
         cols = [x[0] for x in RES[t][1]] + (["last_activity"] if t == "members" else [])
-        return c.execute(f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join('?'*len(cols))})", v).lastrowid
+        return insert(c, f"INSERT INTO {t}({','.join(cols)}) VALUES({','.join('?'*len(cols))})", v)
     for p in [("Monthly",1500,1,"Gym floor access"),("Quarterly",4000,3,"Gym + 4 classes a month"),("Annual",14000,12,"All access + trainer consult")]: ins("plans", *p)
     first = "Juan Ana Mark Liza Paolo Bea Carlo Nina Miguel Joy Ramon Ella Kevin Grace Noel Iris".split()
     last = "Garcia Cruz Bautista Ramos Mendoza Torres Flores Villanueva Aquino Castro Navarro Tan".split()
@@ -121,10 +169,10 @@ def init():
         for t in ("members", "trainers", "programs", "enrolments", "payments", "equipment", "classes", "attendance"): c.execute(f"DELETE FROM {t}")
     c.commit(); c.close()
 
-def migrate():
+def migrate_sqlite():
     """Adds the approval column to older databases; existing accounts stay approved."""
-    c = db()
-    if "approved" not in [r["name"] for r in q(c, "PRAGMA table_info(users)")]:
+    c = sqlite3.connect(DB, timeout=10); c.row_factory = sqlite3.Row
+    if "approved" not in [r["name"] for r in c.execute("PRAGMA table_info(users)")]:
         c.execute("ALTER TABLE users ADD approved INTEGER NOT NULL DEFAULT 1"); c.commit()
     c.close()
 
@@ -151,7 +199,7 @@ def dashboard(c, months):
     paid = lambda m, s="Paid": one(c, "SELECT COALESCE(SUM(amount),0) FROM payments WHERE substr(date,1,7)=? AND status=?", m, s)
     tr = one(c, "SELECT COUNT(*) FROM trainers"); ntr = one(c, "SELECT COUNT(*) FROM trainers WHERE joined>=?", start.isoformat())
     rev = [{"label": add_months(start, -i).strftime("%b"), "value": paid(add_months(start, -i).isoformat()[:7])} for i in range(months-1, -1, -1)]
-    mem = q(c, "SELECT * FROM members ORDER BY last_activity DESC, id DESC LIMIT 4")
+    mem = q(c, "SELECT * FROM members ORDER BY COALESCE(last_activity,'') DESC, id DESC LIMIT 4")
     for m in mem: m["status"] = status(m["expires"], t)
     return {"date": t.isoformat(),
       "stats": {"members":[total, pct(total, total-new)], "active":[act(t), pct(act(t), act(t-dt.timedelta(1)))],
@@ -164,7 +212,7 @@ def listing(c, name, search, page, size=12):
     cols = RES[name][1]; join = ""; sel = "x.*"; keys = [f"x.{k}" for k, _, t, _ in cols if t != "member"]
     if any(t == "member" for _, _, t, _ in cols):
         join = "LEFT JOIN members m ON m.id=x.member_id"; sel += ", m.name AS member_name, m.code AS member_code"; keys += ["m.name", "m.code"]
-    where = " OR ".join(f"{k} LIKE ?" for k in keys); args = [f"%{search}%"] * len(keys)
+    where = " OR ".join(f"CAST({k} AS TEXT) LIKE ?" for k in keys); args = [f"%{search}%"] * len(keys)
     order = "x.date DESC, x.id DESC" if name in ("payments", "attendance") else "x.id DESC" if name in ("members", "enrolments") else "x.id"
     total = one(c, f"SELECT COUNT(*) FROM {name} x {join} WHERE {where}", *args)
     rows = q(c, f"SELECT {sel} FROM {name} x {join} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?", *args, size, (page-1)*size)
@@ -212,7 +260,7 @@ def save(c, name, body, rid=None):
             exp = one(c, "SELECT expires FROM members WHERE id=?", v["member_id"])
             if status(exp, t) == "Expired": raise ValueError("Membership expired. Record a payment first.")
             c.execute("UPDATE members SET last_activity=? WHERE id=?", (f"{v['date']} {v['time']}", v["member_id"]))
-        rid = c.execute(f"INSERT INTO {name}({','.join(v)}) VALUES({','.join('?'*len(v))})", tuple(v.values())).lastrowid
+        rid = insert(c, f"INSERT INTO {name}({','.join(v)}) VALUES({','.join('?'*len(v))})", tuple(v.values()))
     # A payment that becomes Paid and covers the plan price renews the membership.
     if name == "payments" and v["status"] == "Paid" and (not old or old["status"] != "Paid"):
         m = q(c, "SELECT m.expires, p.price, p.months FROM members m JOIN plans p ON p.name=m.plan WHERE m.id=?", v["member_id"])
@@ -299,7 +347,7 @@ class H(BaseHTTPRequestHandler):
             if route == "dashboard": return self.send(200, dashboard(c, 12 if qs.get("months") == "12" else 6))
             if route == "alerts":
                 t = today(c)
-                a = [f"{r['name']} expires {r['expires']}" for r in q(c, "SELECT name,expires FROM members WHERE expires BETWEEN ? AND ? ORDER BY expires LIMIT 8", t.isoformat(), (t+dt.timedelta(14)).isoformat())]
+                a = [f"{r['name']} expires {r['expires']}" for r in q(c, "SELECT name,expires FROM members WHERE expires BETWEEN ? AND ? ORDER BY expires, id LIMIT 8", t.isoformat(), (t+dt.timedelta(14)).isoformat())]
                 a = [f"{r['name']} is under maintenance" for r in q(c, "SELECT name FROM equipment WHERE status='Maintenance'")] + a
                 a = [f"{r['name']} is waiting for account approval (Settings)" for r in q(c, "SELECT name FROM users WHERE approved=0")] + a
                 return self.send(200, a)
@@ -307,9 +355,9 @@ class H(BaseHTTPRequestHandler):
                 s = qs.get("q", "")
                 return self.send(200, [{"page": n, "label": r["name"], "type": RES[n][0]} for n in ("members", "plans", "equipment", "trainers") for r in listing(c, n, s, 1, 4)["rows"]] if s else [])
             if route == "reports":
-                return self.send(200, {"Members by plan": q(c, "SELECT plan AS label, COUNT(*) AS value FROM members GROUP BY plan"),
+                return self.send(200, {"Members by plan": sorted(q(c, "SELECT plan AS label, COUNT(*) AS value FROM members GROUP BY plan"), key=lambda r: r["label"]),
                     "Revenue by month (₱)": q(c, "SELECT substr(date,1,7) AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1 ORDER BY 1 DESC LIMIT 12"),
-                    "Payments by method (₱)": q(c, "SELECT method AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1"),
+                    "Payments by method (₱)": q(c, "SELECT method AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1 ORDER BY 1"),
                     "Check-ins by day": q(c, "SELECT date AS label, COUNT(*) AS value FROM attendance GROUP BY 1 ORDER BY 1 DESC LIMIT 7")})
             if route == "export" and len(p) > 2 and p[2] in RES:
                 rows = listing(c, p[2], "", 1, 10**6)["rows"]; out = io.StringIO()
@@ -348,11 +396,18 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
-    if HOSTED and not os.path.exists(DB):
-        if not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"): sys.exit("Attach a Railway volume first, or your data will be lost on every deploy.")
+    for attempt in range(30):  # Postgres may still be coming up
+        try: first_start = not initialized(); break
+        except Exception as e:
+            if not PG or attempt == 29: raise
+            print(f"Waiting for Postgres: {e}", flush=True); time.sleep(2)
+    if HOSTED and first_start and not (PG and os.path.exists(DB)):
+        if not PG and not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"): sys.exit("Attach a Railway volume first, or your data will be lost on every deploy.")
         if len(os.environ.get("ADMIN_PASSWORD", "")) < 8: sys.exit("Set the ADMIN_PASSWORD variable (8+ characters) before the first start.")
-    if not os.path.exists(DB) and not re.fullmatch(r"[a-z0-9_.]{3,30}", admin_username()):
+    if first_start and not (PG and os.path.exists(DB)) and not re.fullmatch(r"[a-z0-9_.]{3,30}", admin_username()):
         sys.exit("ADMIN_USERNAME must be 3-30 letters, numbers, dots or underscores.")
-    init(); migrate(); port = int(os.environ.get("PORT", 8000))
+    init()
+    if not PG: migrate_sqlite()
+    port = int(os.environ.get("PORT", 8000))
     print(f"FitCore running on port {port}", flush=True)
     ThreadingHTTPServer(("0.0.0.0" if HOSTED else "127.0.0.1", port), H).serve_forever()
