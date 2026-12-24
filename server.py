@@ -176,12 +176,28 @@ def migrate_sqlite():
         c.execute("ALTER TABLE users ADD approved INTEGER NOT NULL DEFAULT 1"); c.commit()
     c.close()
 
+def sync_admin_password():
+    """Applies a new or changed ADMIN_PASSWORD on start. An unchanged one leaves a password set in Settings alone."""
+    pw = os.environ.get("ADMIN_PASSWORD")
+    if not pw: return
+    c = db()
+    try:
+        seen = q(c, "SELECT value FROM settings WHERE key='admin_password_seen'")
+        if seen and check_pw(pw, seen[0]["value"]): return
+        name = admin_username()
+        if not c.execute("UPDATE users SET password=? WHERE username=?", (hash_pw(pw), name)).rowcount:
+            print(f"ADMIN_PASSWORD not applied: there is no account named {name}. Check ADMIN_USERNAME.", flush=True); return
+        c.execute("DELETE FROM settings WHERE key='admin_password_seen'")
+        c.execute("INSERT INTO settings VALUES(?,?)", ("admin_password_seen", hash_pw(pw)))
+        c.commit(); print(f"Password for {name} set from ADMIN_PASSWORD", flush=True)
+    finally: c.close()
+
 def signup(c, body):
     name, user, pw = (str(body.get(k, "")) for k in ("name", "username", "password"))
     name, user = name.strip(), user.strip().lower()
     if not 1 <= len(name) <= 60: raise ValueError("Enter your full name")
     if not re.fullmatch(r"[a-z0-9_.]{3,30}", user): raise ValueError("Username: 3-30 letters, numbers, dots or underscores")
-    if not 8 <= len(pw) <= 128: raise ValueError("Password needs 8 to 128 characters")
+    if not pw: raise ValueError("Enter a password")
     if one(c, "SELECT COUNT(*) FROM users WHERE lower(username)=?", user): raise ValueError("That username is taken")
     if one(c, "SELECT COUNT(*) FROM users WHERE approved=0") >= 20: raise ValueError("Too many requests waiting. Ask an admin.")
     c.execute("INSERT INTO users(username,name,password,approved) VALUES(?,?,?,0)", (user, name, hash_pw(pw)))
@@ -333,7 +349,7 @@ class H(BaseHTTPRequestHandler):
             if route == "logout": SESSIONS.pop(self.token(), None); return self.send(200, {"ok": 1})
             if route == "me":
                 return self.send(200, {"name": one(c, "SELECT name FROM users WHERE username=?", user), "schema": schema(c), "live": live(c),
-                    "settings": {r["key"]: r["value"] for r in q(c, "SELECT * FROM settings")}, "today": today(c).isoformat()})
+                    "settings": {r["key"]: r["value"] for r in q(c, "SELECT * FROM settings") if r["key"] != "admin_password_seen"}, "today": today(c).isoformat()})
             if route == "users":
                 if m == "GET": return self.send(200, q(c, "SELECT rowid AS id, username, name, approved, username=? AS you FROM users ORDER BY rowid", user))
                 target = q(c, "SELECT username FROM users WHERE rowid=?", rid or 0)
@@ -373,7 +389,6 @@ class H(BaseHTTPRequestHandler):
                     if k == "max_capacity" and not (v.isdigit() and int(v) > 0): raise ValueError("Capacity must be a number above 0")
                     c.execute("UPDATE settings SET value=? WHERE key=?", (v, k))
                 if body.get("password"):
-                    if len(str(body["password"])) < 8: raise ValueError("Password needs 8+ characters")
                     c.execute("UPDATE users SET password=? WHERE username=?", (hash_pw(str(body["password"])), user))
                     for sid in [k for k in SESSIONS if k != self.token()]: SESSIONS.pop(sid, None)
                 c.commit(); return self.send(200, {"ok": 1})
@@ -404,11 +419,12 @@ if __name__ == "__main__":
             print(f"Waiting for Postgres: {e}", flush=True); time.sleep(2)
     if HOSTED and first_start and not (PG and os.path.exists(DB)):
         if not PG and not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"): sys.exit("Attach a Railway volume first, or your data will be lost on every deploy.")
-        if len(os.environ.get("ADMIN_PASSWORD", "")) < 8: sys.exit("Set the ADMIN_PASSWORD variable (8+ characters) before the first start.")
+        if not os.environ.get("ADMIN_PASSWORD"): sys.exit("Set the ADMIN_PASSWORD variable before the first start.")
     if first_start and not (PG and os.path.exists(DB)) and not re.fullmatch(r"[a-z0-9_.]{3,30}", admin_username()):
         sys.exit("ADMIN_USERNAME must be 3-30 letters, numbers, dots or underscores.")
     init()
     if not PG: migrate_sqlite()
+    sync_admin_password()
     port = int(os.environ.get("PORT", 8000))
     print(f"FitCore running on port {port}", flush=True)
     ThreadingHTTPServer(("0.0.0.0" if HOSTED else "127.0.0.1", port), H).serve_forever()
