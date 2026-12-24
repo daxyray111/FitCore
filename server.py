@@ -281,7 +281,8 @@ class H(BaseHTTPRequestHandler):
         safety = [("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-store")]
         if HOSTED: safety.append(("Strict-Transport-Security", "max-age=31536000"))
         for k, v in [("Content-Type", ctype), ("Content-Length", str(len(body))), *safety, *headers]: self.send_header(k, v)
-        self.end_headers(); self.wfile.write(body)
+        self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
 
     def token(self):
         for part in self.headers.get("Cookie", "").split(";"):
@@ -298,14 +299,14 @@ class H(BaseHTTPRequestHandler):
                 try: self.body = json.loads(self.rfile.read(size) or b"{}")
                 except (ValueError, RecursionError): return self.send(400, {"error": "Invalid JSON"})
                 if not isinstance(self.body, dict): return self.send(400, {"error": "Invalid request"})
-            write = self.command != "GET" and self.path.split("?")[0] != "/api/login"
+            write = self.command not in ("GET", "HEAD") and self.path.split("?")[0] != "/api/login"
             with LOCK if write else contextlib.nullcontext(): self.route()
         except (ValueError, OverflowError): self.send(400, {"error": "Invalid request"})
         except Exception:
             traceback.print_exc(); self.send(500, {"error": "Server error"})
 
     def route(self):
-        u = urlparse(self.path); p = u.path.strip("/").split("/"); qs = {k: v[0] for k, v in parse_qs(u.query).items()}; m = self.command
+        u = urlparse(self.path); p = u.path.strip("/").split("/"); qs = {k: v[0] for k, v in parse_qs(u.query).items()}; m = "GET" if self.command == "HEAD" else self.command
         if p == ["health"]: return self.send(200, {"ok": 1})
         if p[0] != "api":
             name = {"": "index.html", "app.js": "app.js", "style.css": "style.css"}.get(u.path.strip("/"))
@@ -392,7 +393,7 @@ class H(BaseHTTPRequestHandler):
         except ValueError as e: self.send(400, {"error": str(e)})
         finally: c.close()
 
-    do_GET = do_POST = do_PUT = do_DELETE = handle_any
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = handle_any
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
