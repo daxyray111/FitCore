@@ -18,7 +18,7 @@ bolt:'<path d="M13 2L5 14h6l-1 8 9-13h-6z" fill="currentColor"/>',dollar:'<path 
 out:'<path d="M10 4H4v16h6M9 12h11M16 8l4 4-4 4"/>',plus:'<circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/>',
 run:'<path d="M4 19h16M6 15l13-2M17 13l-3-9h4"/>',rack:'<path d="M6 3v18M18 3v18M3 8h18M4 21h4M16 21h4"/>'}[n]||''}</svg>`;
 const NAV=[['dashboard','Dashboard','dash'],...'members:Members,trainers:Trainers,plans:Membership Plans,programs:Workout Plans,payments:Payments,equipment:Equipment,classes:Class Schedule,attendance:Attendance,reports:Reports,settings:Settings'.split(',').map(x=>{const[a,b]=x.split(':');return[a,b,a]})];
-let me, months=6, state={q:'',page:1};
+let me, alerts=[], months=6, state={q:'',page:1};
 
 async function api(path,method='GET',body){
   const r=await fetch('/api/'+path,{method,headers:{'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
@@ -32,10 +32,26 @@ const initials=n=>esc(n.split(' ').map(w=>w[0]).slice(0,2).join(''));
 const av=n=>`<span class="av">${initials(n)}</span>`;
 const st=s=>`<span class="st ${s}">${s=='Expiring'?'● ':''}${s}</span>`;
 
-function login(){
-  root.innerHTML=`<form class="card login"><h1>FitCore</h1><p class="mut">Gym System · Admin sign in</p>
-  <label>Username<input name="username" value="admin" required></label><label>Password<input name="password" type="password" required></label><button class="btn">Sign in</button></form>`;
-  root.firstChild.onsubmit=async e=>{e.preventDefault();await api('login','POST',Object.fromEntries(new FormData(e.target)));start()};
+function login(signup){
+  me=null;
+  const field=(n,l,t='text',x='')=>`<label>${l}<input name="${n}" type="${t}" required ${x}></label>`;
+  root.innerHTML=`<form class="card login"><h1>FitCore</h1><p class="mut">Gym System · ${signup?'Create an account':'Admin sign in'}</p>
+  ${signup?field('name','Full name'):''}${field('username','Username','text','autocomplete="username"')}${field('password','Password','password',signup?'minlength="8" autocomplete="new-password"':'autocomplete="current-password"')}${signup?field('confirm','Confirm password','password','autocomplete="new-password"'):''}
+  <button class="btn">${signup?'Sign up':'Sign in'}</button><p class="mut" style="text-align:center;margin-top:14px">${signup?'Already have an account?':'No account?'} <button type="button" class="link" id="swap">${signup?'Sign in':'Sign up'}</button></p></form>`;
+  $('#swap').onclick=()=>login(!signup);
+  root.firstChild.onsubmit=async e=>{e.preventDefault();const v=Object.fromEntries(new FormData(e.target));
+    if(!signup){await api('login','POST',v);return start()}
+    if(v.password!=v.confirm)return toast('Passwords do not match');
+    await api('signup','POST',v);login();toast('Account created. An admin must approve it before you can sign in.')};
+}
+async function accounts(){
+  const rows=await api('users');
+  if(page()!='settings')return;
+  $('#accounts')?.remove();
+  $('#view').insertAdjacentHTML('beforeend',`<div class="card scroll" id="accounts" style="max-width:640px;margin-top:16px"><div class="head"><h2>Accounts</h2></div><table><tr><th>Name</th><th>Username</th><th>Status</th><th></th></tr>${rows.map(u=>`<tr><td>${esc(u.name)}</td><td>${esc(u.username)}</td><td>${u.approved?'Approved':'Waiting'}</td><td style="text-align:right">${u.approved?'':`<button class="link" data-ok="${u.id}">Approve</button> &nbsp; `}${u.you?'<small>You</small>':`<button class="mut" data-rm="${u.id}">Remove</button>`}</td></tr>`).join('')}</table></div>`);
+  const act=async(id,method)=>{await api('users/'+id,method,{});toast('Saved');refresh();accounts()};
+  document.querySelectorAll('[data-ok]').forEach(b=>b.onclick=()=>act(b.dataset.ok,'PUT'));
+  document.querySelectorAll('[data-rm]').forEach(b=>b.onclick=()=>{if(confirm('Remove this account?'))act(b.dataset.rm,'DELETE')});
 }
 async function start(){
   me=await api('me');
@@ -52,13 +68,18 @@ async function start(){
     $('#res').innerHTML=r.map(x=>`<a href="#${x.page}" data-q="${esc(x.label)}">${esc(x.label)} <small>· ${x.type}</small></a>`).join('')};
   $('#res').onclick=e=>{const a=e.target.closest('a');if(!a)return;e.preventDefault();state={q:a.dataset.q,page:1};$('#res').innerHTML='';$('#gs').value='';
     const h=a.getAttribute('href');if(location.hash==h)render();else{state.keep=1;location.hash=h}};
-  const alerts=await api('alerts');if(alerts.length)$('#bell').classList.add('has');
   $('#bell').onclick=()=>{const d=$('#alerts');d.innerHTML=d.innerHTML?'':(alerts.length?alerts:['No alerts']).map(a=>`<div>${esc(a)}</div>`).join('')};
   render();
 }
 const page=()=>location.hash.slice(1)||'dashboard';
 window.onhashchange=()=>{if(!me)return;state=state.keep?{q:state.q,page:1}:{q:'',page:1};render()};
+async function refresh(){
+  const [a,m]=await Promise.all([api('alerts'),api('me')]);alerts=a;me=m;
+  $('#bell').classList.toggle('has',a.length>0);
+  $('#peak').textContent=m.live.peak;$('#cap').textContent=m.live.capacity+'%';$('#capbar').style.width=m.live.capacity+'%';
+}
 async function render(){
+  refresh();
   const p=page(), item=NAV.find(n=>n[0]==p)||(p=='enrolments'?['programs','Enrolments']:NAV[0]);
   document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('on',a.dataset.k==item[0]));
   $('#h').textContent=item[1];
@@ -108,11 +129,12 @@ async function table(p){
   if(page()!=p||q!=state.q)return;
   const cols=me.schema[p][1], pages=Math.max(1,Math.ceil(d.total/d.size));
   const cell=(r,[k,,t])=>t=='member'?`${esc(r.member_name)} <small>${esc(r.member_code)}</small>`:t=='date'?date(r[k]):k=='price'||k=='amount'?P(r[k]):esc(r[k]);
+  if(state.page>pages){state.page=pages;return table(p)}
   $('#tbl').innerHTML=`<div class="scroll"><table><tr>${cols.map(c=>`<th>${c[1]}</th>`).join('')}${p=='members'?'<th>Status</th>':p=='programs'?'<th>Members</th><th>Progress</th>':''}<th></th></tr>${d.rows.map((r,i)=>`<tr>${cols.map(c=>`<td>${cell(r,c)}</td>`).join('')}${p=='members'?`<td>${st(r.status)}</td>`:p=='programs'?`<td>${r.members}</td><td>${r.progress}%</td>`:''}<td style="text-align:right;white-space:nowrap"><button class="link" data-e="${i}">Edit</button> &nbsp; <button class="mut" data-d="${r.id}">Delete</button></td></tr>`).join('')}</table></div>
   <div class="foot"><small>${d.total.toLocaleString()} records · page ${state.page} of ${pages}</small><span><button class="btn alt" id="prev" ${state.page<2?'disabled':''}>‹ Prev</button> <button class="btn alt" id="next" ${state.page>=pages?'disabled':''}>Next ›</button></span></div>`;
   $('#prev').onclick=()=>{state.page--;table(p)};$('#next').onclick=()=>{state.page++;table(p)};
   document.querySelectorAll('[data-e]').forEach(b=>b.onclick=()=>form(p,d.rows[b.dataset.e]));
-  document.querySelectorAll('[data-d]').forEach(b=>b.onclick=async()=>{if(!confirm('Delete this record?'+(p=='members'?' Their payments and attendance are deleted too.':'')))return;await api(p+'/'+b.dataset.d,'DELETE');toast('Deleted');table(p)});
+  document.querySelectorAll('[data-d]').forEach(b=>b.onclick=async()=>{if(!confirm('Delete this record?'+(p=='members'?' Their payments and attendance are deleted too.':'')))return;await api(p+'/'+b.dataset.d,'DELETE');toast('Deleted');table(p);refresh()});
 }
 async function form(p,row){
   me=await api('me');
@@ -139,6 +161,11 @@ function settings(){
   const s=me.settings, f=(k,l,t='text',v=s[k],x='')=>`<label>${l}<input name="${k}" type="${t}" value="${esc(v)}" ${x}></label>`;
   $('#view').innerHTML=`<form class="card" style="max-width:480px;padding:20px;margin-top:16px">${f('gym_name','Gym name')}${f('max_capacity','Maximum people (gym capacity)','number')}${f('password','New password (leave empty to keep)','password','','minlength="8" autocomplete="new-password"')}<button class="btn">Save settings</button></form>`;
   $('#view form').onsubmit=async e=>{e.preventDefault();await api('settings','PUT',Object.fromEntries(new FormData(e.target)));await start();toast('Settings saved')};
+  accounts();
 }
 setInterval(()=>{if(me&&page()=='dashboard'&&!document.hidden&&!$('#dlg').open&&document.activeElement?.tagName!='SELECT')dashboard(true)},5000);
 api('me').then(start).catch(()=>{});
+// Close the notification and search lists on outside clicks and page changes.
+function closeDrops(keep){for(const [id,box] of [['alerts','.bell'],['res','.search']]){const d=$('#'+id);if(d&&!keep?.closest(box))d.innerHTML=''}}
+document.addEventListener('click',e=>closeDrops(e.target),true);
+window.addEventListener('hashchange',()=>closeDrops());

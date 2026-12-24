@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """FitCore Gym System. Run: python server.py  ->  http://localhost:8000"""
-import csv, hashlib, hmac, io, json, os, random, secrets, sqlite3, datetime as dt
+import contextlib, csv, hashlib, hmac, io, json, os, random, re, secrets, sqlite3, threading, traceback, datetime as dt
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(ROOT, "fitcore-live.db")
 SESSIONS = {}
+LOCK = threading.Lock()  # one write at a time, so IDs and duplicate checks stay correct
 
 # name: (label, [(column, label, type, options)])   type: text|number|date|select|member
 def f(c, l, t="text", o=None): return (c, l, t, o)
@@ -19,7 +20,7 @@ RES = {
  "enrolments": ("Enrolments", [f("member_id","Member","member"), f("program","Program","select","@programs"), f("start","Start date","date")]),
  "payments": ("Payments", [f("member_id","Member","member"), f("amount","Amount (₱)","number"), f("date","Date","date"), f("method","Method","select",["Cash","GCash","Card","Bank"]), f("status","Status","select",["Paid","Pending"])]),
  "equipment": ("Equipment", [f("name","Equipment"), f("units","Units","number"), f("unit_label","Unit label","select",["Units","Sets"]), f("status","Status","select",["Available","In Use","Maintenance"])]),
- "classes": ("Class Schedule", [f("name","Class"), f("day","Day","select",["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]), f("time","Time (HH:MM)"), f("trainer","Trainer"), f("slots","Slots","number")]),
+ "classes": ("Class Schedule", [f("name","Class"), f("day","Day","select",["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]), f("time","Time (HH:MM)"), f("trainer","Trainer","select","@trainers"), f("slots","Slots","number")]),
  "attendance": ("Attendance", [f("member_id","Member","member"), f("date","Date","date"), f("time","Time (HH:MM)")]),
 }
 
@@ -73,7 +74,7 @@ def init():
         defs = ", ".join(f"{k} {'INTEGER' if t in ('number','member') else 'TEXT'}" for k, _, t, _ in cols)
         c.execute(f"CREATE TABLE {n}(id INTEGER PRIMARY KEY AUTOINCREMENT, {defs})")
     c.execute("ALTER TABLE members ADD last_activity TEXT")
-    c.execute("INSERT INTO users VALUES('admin','Spencer',?)", (hash_pw("admin123"),))
+    c.execute("INSERT INTO users(username,name,password) VALUES('admin','Spencer',?)", (hash_pw("admin123"),))
     c.executemany("INSERT INTO settings VALUES(?,?)", {"gym_name":"FitCore","max_capacity":"440"}.items())
     def ins(t, *v):
         cols = [x[0] for x in RES[t][1]] + (["last_activity"] if t == "members" else [])
@@ -94,7 +95,7 @@ def init():
                        random.choice(PLANS), j.isoformat(), (T + D(random.randrange(-20, 300))).isoformat(), ""))
     for i in range(24):
         j = M if i >= 22 else M - D(30 + i*20)
-        ins("trainers", f"{random.choice(first)} {random.choice(last)}", random.choice(["Strength","Cardio","Yoga","CrossFit","Boxing"]), "0918 000 0000", j.isoformat())
+        ins("trainers", f"{first[i % len(first)]} {last[(i*5) % len(last)]}", random.choice(["Strength","Cardio","Yoga","CrossFit","Boxing"]), "0918 000 0000", j.isoformat())
     for p in [("Strength Program",12,"Advanced",86,67),("Fat Loss Program",8,"All Levels",24,36),("Muscle Gain",12,"Intermediate",72,60),("Beginner Fitness",4,"Beginner",45,13)]:
         ins("programs", *p[:3])
         for m in random.sample(ids, p[3]): ins("enrolments", m, p[0], ago(p[4]))
@@ -110,6 +111,23 @@ def init():
     for d, n in [(T - D(1), 289), (T, 342)]:
         for m in random.sample(ids, n): ins("attendance", m, d.isoformat(), f"{random.choice([6,7,9,12,15,17,17,17,18,18,18,19,19,19] if d < T else range(min(6, dt.datetime.now().hour), dt.datetime.now().hour+1)):02d}:{random.randrange(60) if d < T else 0:02d}")
     c.commit(); c.close()
+
+def migrate():
+    """Adds the approval column to older databases; existing accounts stay approved."""
+    c = db()
+    if "approved" not in [r["name"] for r in q(c, "PRAGMA table_info(users)")]:
+        c.execute("ALTER TABLE users ADD approved INTEGER NOT NULL DEFAULT 1"); c.commit()
+    c.close()
+
+def signup(c, body):
+    name, user, pw = (str(body.get(k, "")) for k in ("name", "username", "password"))
+    name, user = name.strip(), user.strip().lower()
+    if not 1 <= len(name) <= 60: raise ValueError("Enter your full name")
+    if not re.fullmatch(r"[a-z0-9_.]{3,30}", user): raise ValueError("Username: 3-30 letters, numbers, dots or underscores")
+    if not 8 <= len(pw) <= 128: raise ValueError("Password needs 8 to 128 characters")
+    if one(c, "SELECT COUNT(*) FROM users WHERE lower(username)=?", user): raise ValueError("That username is taken")
+    if one(c, "SELECT COUNT(*) FROM users WHERE approved=0") >= 20: raise ValueError("Too many requests waiting. Ask an admin.")
+    c.execute("INSERT INTO users(username,name,password,approved) VALUES(?,?,?,0)", (user, name, hash_pw(pw)))
 
 def status(exp, t):
     days = (dt.date.fromisoformat(exp) - t).days
@@ -153,8 +171,8 @@ def validate(c, name, body):
         v = str(body.get(k, "")).strip()
         if not v and k not in ("phone", "perks"): raise ValueError(f"{label} is required")
         try:
-            if t in ("number", "member"): v = int(v); assert v >= 0
-            if t == "date": dt.date.fromisoformat(v)
+            if t in ("number", "member"): v = int(v); assert 0 <= v <= 1_000_000_000
+            if t == "date": v = dt.date.fromisoformat(v).isoformat()
             if t == "select": assert v in opts
             if t == "member": assert one(c, "SELECT COUNT(*) FROM members WHERE id=?", v)
         except (ValueError, AssertionError): raise ValueError(f"Invalid {label}")
@@ -166,7 +184,8 @@ def validate(c, name, body):
 
 def save(c, name, body, rid=None):
     v = validate(c, name, body); t = today(c); old = None
-    if name in ("plans", "programs") and one(c, f"SELECT COUNT(*) FROM {name} WHERE name=? AND id!=?", v["name"], rid or 0): raise ValueError("That name is already used")
+    if name in ("plans", "programs", "trainers") and one(c, f"SELECT COUNT(*) FROM {name} WHERE name=? AND id!=?", v["name"], rid or 0): raise ValueError("That name is already used")
+    if name == "attendance" and one(c, "SELECT COUNT(*) FROM attendance WHERE member_id=? AND date=? AND id!=?", v["member_id"], v["date"], rid or 0): raise ValueError("Already checked in for that day")
     if name == "enrolments" and one(c, "SELECT COUNT(*) FROM enrolments WHERE member_id=? AND program=? AND id!=?", v["member_id"], v["program"], rid or 0): raise ValueError("Member is already in that program")
     if rid:
         rows = q(c, f"SELECT * FROM {name} WHERE id=?", rid)
@@ -174,6 +193,7 @@ def save(c, name, body, rid=None):
         old = rows[0]
         c.execute(f"UPDATE {name} SET {','.join(k+'=?' for k in v)} WHERE id=?", (*v.values(), rid))
         if name == "plans": c.execute("UPDATE members SET plan=? WHERE plan=?", (v["name"], old["name"]))
+        if name == "trainers": c.execute("UPDATE classes SET trainer=? WHERE trainer=?", (v["name"], old["name"]))
         if name == "programs": c.execute("UPDATE enrolments SET program=? WHERE program=?", (v["name"], old["name"]))
     else:
         if name == "members":
@@ -205,22 +225,38 @@ class H(BaseHTTPRequestHandler):
             if k == "sid": return v
 
     def handle_any(self):
+        try:
+            self.body = {}
+            if self.command in ("POST", "PUT"):
+                if "application/json" not in self.headers.get("Content-Type", ""): return self.send(415, {"error": "JSON only"})
+                size = int(self.headers.get("Content-Length", 0))
+                if not 0 <= size <= 100_000: return self.send(413, {"error": "Request too large"})
+                try: self.body = json.loads(self.rfile.read(size) or b"{}")
+                except (ValueError, RecursionError): return self.send(400, {"error": "Invalid JSON"})
+                if not isinstance(self.body, dict): return self.send(400, {"error": "Invalid request"})
+            write = self.command != "GET" and self.path.split("?")[0] != "/api/login"
+            with LOCK if write else contextlib.nullcontext(): self.route()
+        except (ValueError, OverflowError): self.send(400, {"error": "Invalid request"})
+        except Exception:
+            traceback.print_exc(); self.send(500, {"error": "Server error"})
+
+    def route(self):
         u = urlparse(self.path); p = u.path.strip("/").split("/"); qs = {k: v[0] for k, v in parse_qs(u.query).items()}; m = self.command
         if p[0] != "api":
             name = {"": "index.html", "app.js": "app.js", "style.css": "style.css"}.get(u.path.strip("/"))
             if not name: return self.send(404, {"error": "Not found"})
             ctype = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[name.split(".")[-1]]
             with open(os.path.join(ROOT, "static", name), "rb") as fh: return self.send(200, fh.read(), ctype + "; charset=utf-8")
-        body = {}
-        if m in ("POST", "PUT"):
-            if "application/json" not in self.headers.get("Content-Type", ""): return self.send(415, {"error": "JSON only"})
-            body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 100_000)) or b"{}")
+        body = self.body
         c = db()
         try:
             route = p[1] if len(p) > 1 else ""; rid = int(p[2]) if len(p) > 2 and p[2].isdigit() else None
+            if route == "signup" and m == "POST":
+                signup(c, body); c.commit(); return self.send(200, {"ok": 1})
             if route == "login" and m == "POST":
-                r = q(c, "SELECT * FROM users WHERE username=?", str(body.get("username", "")))
+                r = q(c, "SELECT * FROM users WHERE username=?", str(body.get("username", "")).strip().lower())
                 if not r or not check_pw(str(body.get("password", "")), r[0]["password"]): return self.send(401, {"error": "Wrong username or password"})
+                if not r[0]["approved"]: return self.send(403, {"error": "Your account is waiting for admin approval"})
                 sid = secrets.token_urlsafe(32); SESSIONS[sid] = r[0]["username"]
                 return self.send(200, {"ok": 1}, headers=[("Set-Cookie", f"sid={sid}; HttpOnly; SameSite=Strict; Path=/")])
             user = SESSIONS.get(self.token())
@@ -229,11 +265,23 @@ class H(BaseHTTPRequestHandler):
             if route == "me":
                 return self.send(200, {"name": one(c, "SELECT name FROM users WHERE username=?", user), "schema": schema(c), "live": live(c),
                     "settings": {r["key"]: r["value"] for r in q(c, "SELECT * FROM settings")}, "today": today(c).isoformat()})
+            if route == "users":
+                if m == "GET": return self.send(200, q(c, "SELECT rowid AS id, username, name, approved, username=? AS you FROM users ORDER BY rowid", user))
+                target = q(c, "SELECT username FROM users WHERE rowid=?", rid or 0)
+                if not target: return self.send(404, {"error": "Account not found"})
+                name = target[0]["username"]
+                if m == "PUT": c.execute("UPDATE users SET approved=1 WHERE username=?", (name,))
+                elif m == "DELETE":
+                    if name == user: raise ValueError("You cannot remove your own account")
+                    c.execute("DELETE FROM users WHERE username=?", (name,))
+                    for sid in [k for k, v in SESSIONS.items() if v == name]: SESSIONS.pop(sid, None)
+                c.commit(); return self.send(200, {"ok": 1})
             if route == "dashboard": return self.send(200, dashboard(c, 12 if qs.get("months") == "12" else 6))
             if route == "alerts":
                 t = today(c)
                 a = [f"{r['name']} expires {r['expires']}" for r in q(c, "SELECT name,expires FROM members WHERE expires BETWEEN ? AND ? ORDER BY expires LIMIT 8", t.isoformat(), (t+dt.timedelta(14)).isoformat())]
                 a = [f"{r['name']} is under maintenance" for r in q(c, "SELECT name FROM equipment WHERE status='Maintenance'")] + a
+                a = [f"{r['name']} is waiting for account approval (Settings)" for r in q(c, "SELECT name FROM users WHERE approved=0")] + a
                 return self.send(200, a)
             if route == "search":
                 s = qs.get("q", "")
@@ -256,8 +304,9 @@ class H(BaseHTTPRequestHandler):
                     if k == "max_capacity" and not (v.isdigit() and int(v) > 0): raise ValueError("Capacity must be a number above 0")
                     c.execute("UPDATE settings SET value=? WHERE key=?", (v, k))
                 if body.get("password"):
-                    if len(body["password"]) < 8: raise ValueError("Password needs 8+ characters")
-                    c.execute("UPDATE users SET password=? WHERE username=?", (hash_pw(body["password"]), user))
+                    if len(str(body["password"])) < 8: raise ValueError("Password needs 8+ characters")
+                    c.execute("UPDATE users SET password=? WHERE username=?", (hash_pw(str(body["password"])), user))
+                    for sid in [k for k in SESSIONS if k != self.token()]: SESSIONS.pop(sid, None)
                 c.commit(); return self.send(200, {"ok": 1})
             if route in RES:
                 if m == "GET": return self.send(200, listing(c, route, qs.get("q", ""), max(1, int(qs.get("page", 1)))))
@@ -267,8 +316,10 @@ class H(BaseHTTPRequestHandler):
                     if route == "members":
                         for t in ("payments", "attendance", "enrolments"): c.execute(f"DELETE FROM {t} WHERE member_id=?", (rid,))
                     if route == "plans" and one(c, "SELECT COUNT(*) FROM members WHERE plan=(SELECT name FROM plans WHERE id=?)", rid): raise ValueError("Members are on this plan. Move them first.")
+                    if route == "trainers" and one(c, "SELECT COUNT(*) FROM classes WHERE trainer=(SELECT name FROM trainers WHERE id=?)", rid): raise ValueError("This trainer has classes. Reassign them first.")
                     if route == "programs": c.execute("DELETE FROM enrolments WHERE program=(SELECT name FROM programs WHERE id=?)", (rid,))
-                    c.execute(f"DELETE FROM {route} WHERE id=?", (rid,)); c.commit(); return self.send(200, {"ok": 1})
+                    if not c.execute(f"DELETE FROM {route} WHERE id=?", (rid,)).rowcount: return self.send(404, {"error": "Record not found"})
+                    c.commit(); return self.send(200, {"ok": 1})
             self.send(404, {"error": "Not found"})
         except ValueError as e: self.send(400, {"error": str(e)})
         finally: c.close()
@@ -277,6 +328,6 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
-    init(); port = int(os.environ.get("PORT", 8000))
+    init(); migrate(); port = int(os.environ.get("PORT", 8000))
     print(f"FitCore running at http://localhost:{port}  (login: admin / admin123)")
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

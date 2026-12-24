@@ -5,6 +5,8 @@ Needs Python 3.8+. Nothing to install.
 
 Open http://localhost:8000 and sign in with **admin / admin123**. Change the password in Settings.
 
+**Sign up:** use the link on the sign-in page. An existing admin approves new accounts in Settings > Accounts. Approved accounts have full admin access.
+
 - `server.py` - backend API and SQLite database (`fitcore.db`, created on first run)
 - `static/` - frontend
 - Uses today's date. The dashboard refreshes every 5 seconds.
