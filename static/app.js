@@ -1,6 +1,6 @@
 const $=s=>document.querySelector(s), root=$('#root');
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
-const P=n=>'₱'+Number(n).toLocaleString('en-US');
+const P=n=>'KSh '+Number(n).toLocaleString('en-US');
 const date=(s,o={month:'short',day:'2-digit',year:'numeric'})=>new Date(s+'T00:00').toLocaleDateString('en-US',o);
 const I=n=>`<svg viewBox="0 0 24 24">${{
 dash:'<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" fill="currentColor"/>',
@@ -14,7 +14,7 @@ attendance:'<path d="M5 8a8 8 0 0114 0M4 16v-3a8 8 0 0116 0v2M8 20v-7a4 4 0 018 
 reports:'<path d="M5 20v-8M12 20V4M19 20V9" stroke-width="4"/>',
 settings:'<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/>',
 search:'<circle cx="11" cy="11" r="7"/><path d="M16 16l5 5"/>',bell:'<path d="M18 16V10a6 6 0 00-12 0v6l-2 2h16zM10 21h4"/>',
-bolt:'<path d="M13 2L5 14h6l-1 8 9-13h-6z" fill="currentColor"/>',dollar:'<path d="M12 2v20M17 6c-1-2-10-3-10 2s10 3 10 8-9 4-10 2"/>',
+bolt:'<path d="M13 2L5 14h6l-1 8 9-13h-6z" fill="currentColor"/>',cash:'<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="3"/><path d="M6 12h.01M18 12h.01"/>',
 out:'<path d="M10 4H4v16h6M9 12h11M16 8l4 4-4 4"/>',plus:'<circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/>',
 run:'<path d="M4 19h16M6 15l13-2M17 13l-3-9h4"/>',rack:'<path d="M6 3v18M18 3v18M3 8h18M4 21h4M16 21h4"/>'}[n]||''}</svg>`;
 const NAV=[['dashboard','Dashboard','dash'],...'members:Members,trainers:Trainers,plans:Membership Plans,programs:Workout Plans,payments:Payments,equipment:Equipment,classes:Class Schedule,attendance:Attendance,reports:Reports,settings:Settings'.split(',').map(x=>{const[a,b]=x.split(':');return[a,b,a]})];
@@ -96,11 +96,11 @@ async function dashboard(auto){
   if(page()!='dashboard')return;
   const snap=JSON.stringify(d);if(auto&&snap==shown)return;shown=snap;
   $('#peak').textContent=d.live.peak;$('#cap').textContent=d.live.capacity+'%';$('#capbar').style.width=d.live.capacity+'%';
-  const stat=(i,l,v,c,n,to)=>`<div class="card stat"><i>${I(i)}</i><div>${l}<b>${v}</b><span class="up ${c<0?'neg':''}">${c<0?'↓':'↑'} ${Math.abs(c)}%</span><small>${n}</small></div><a class="dots" href="#${to}">•••</a></div>`;
+  const stat=(i,l,v,c,n,to)=>`<div class="card stat"><i>${I(i)}</i><div>${l}<b class="${i=='cash'?'money':''}">${v}</b><span class="up ${c<0?'neg':''}">${c<0?'↓':'↑'} ${Math.abs(c)}%</span><small>${n}</small></div><a class="dots" href="#${to}">•••</a></div>`;
   const max=Math.max(...d.revenue.map(r=>r.value),1)*1.08;
   const eqi=n=>/tread/i.test(n)?'run':/squat|cable/i.test(n)?'rack':/leg/i.test(n)?'reports':'equipment';
   $('#view').innerHTML=`<div class="date">${I('classes')}${date(d.date,{weekday:'long',month:'long',day:'numeric',year:'numeric'})}</div>
-  <div class="stats">${stat('members','Total Members',s.members[0].toLocaleString(),s.members[1],'vs last month','members')}${stat('bolt','Active Today',s.active[0],s.active[1],'vs yesterday','attendance')}${stat('dollar','Monthly Revenue',P(s.revenue[0]),s.revenue[1],'vs last month','payments')}${stat('reports','Total Trainers',s.trainers[0],s.trainers[1],s.trainers[2]+' new this month','trainers')}</div>
+  <div class="stats">${stat('members','Total Members',s.members[0].toLocaleString(),s.members[1],'vs last month','members')}${stat('bolt','Active Today',s.active[0],s.active[1],'vs yesterday','attendance')}${stat('cash','Monthly Revenue',P(s.revenue[0]),s.revenue[1],'vs last month','payments')}${stat('reports','Total Trainers',s.trainers[0],s.trainers[1],s.trainers[2]+' new this month','trainers')}</div>
   <div class="grid">
   <section class="card"><div class="head"><div><h2>Members</h2><small>Recent member activity</small></div><a class="link" href="#members">View All ›</a></div>
    <div class="scroll"><table><tr><th>Member</th><th>Plan</th><th>Expires</th><th>Status</th><th></th></tr>${d.members.map(m=>`<tr><td><div class="who">${av(m.name)}<div><b>${esc(m.name)}</b><small>ID: ${m.code} • Joined ${date(m.joined,{month:'short',year:'numeric'})}</small></div></div></td><td><span class="tag">${m.plan}</span></td><td>${date(m.expires)}</td><td>${st(m.status)}</td><td><button data-edit="${m.id}">•••</button></td></tr>`).join('')}</table></div>

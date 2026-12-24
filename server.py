@@ -21,10 +21,10 @@ PLANS = "@plans"  # options are read from the database
 RES = {
  "members": ("Members", [f("code","Member ID","auto"), f("name","Name"), f("phone","Phone"), f("plan","Plan","select",PLANS), f("joined","Joined","date"), f("expires","Expires","date")]),
  "trainers": ("Trainers", [f("name","Name"), f("specialty","Specialty"), f("phone","Phone"), f("joined","Joined","date")]),
- "plans": ("Membership Plans", [f("name","Plan"), f("price","Price (₱)","number"), f("months","Months","number"), f("perks","Perks")]),
+ "plans": ("Membership Plans", [f("name","Plan"), f("price","Price (KSh)","number"), f("months","Months","number"), f("perks","Perks")]),
  "programs": ("Workout Plans", [f("name","Program"), f("weeks","Weeks","number"), f("level","Level","select",["All Levels","Beginner","Intermediate","Advanced"])]),
  "enrolments": ("Enrolments", [f("member_id","Member","member"), f("program","Program","select","@programs"), f("start","Start date","date")]),
- "payments": ("Payments", [f("member_id","Member","member"), f("amount","Amount (₱)","number"), f("date","Date","date"), f("method","Method","select",["Cash","GCash","Card","Bank"]), f("status","Status","select",["Paid","Pending"])]),
+ "payments": ("Payments", [f("member_id","Member","member"), f("amount","Amount (KSh)","number"), f("date","Date","date"), f("method","Method","select",["Cash","GCash","Card","Bank"]), f("status","Status","select",["Paid","Pending"])]),
  "equipment": ("Equipment", [f("name","Equipment"), f("units","Units","number"), f("unit_label","Unit label","select",["Units","Sets"]), f("status","Status","select",["Available","In Use","Maintenance"])]),
  "classes": ("Class Schedule", [f("name","Class"), f("day","Day","select",["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]), f("time","Time (HH:MM)"), f("trainer","Trainer","select","@trainers"), f("slots","Slots","number")]),
  "attendance": ("Attendance", [f("member_id","Member","member"), f("date","Date","date"), f("time","Time (HH:MM)")]),
@@ -357,8 +357,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, [{"page": n, "label": r["name"], "type": RES[n][0]} for n in ("members", "plans", "equipment", "trainers") for r in listing(c, n, s, 1, 4)["rows"]] if s else [])
             if route == "reports":
                 return self.send(200, {"Members by plan": sorted(q(c, "SELECT plan AS label, COUNT(*) AS value FROM members GROUP BY plan"), key=lambda r: r["label"]),
-                    "Revenue by month (₱)": q(c, "SELECT substr(date,1,7) AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1 ORDER BY 1 DESC LIMIT 12"),
-                    "Payments by method (₱)": q(c, "SELECT method AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1 ORDER BY 1"),
+                    "Revenue by month (KSh)": q(c, "SELECT substr(date,1,7) AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1 ORDER BY 1 DESC LIMIT 12"),
+                    "Payments by method (KSh)": q(c, "SELECT method AS label, SUM(amount) AS value FROM payments WHERE status='Paid' GROUP BY 1 ORDER BY 1"),
                     "Check-ins by day": q(c, "SELECT date AS label, COUNT(*) AS value FROM attendance GROUP BY 1 ORDER BY 1 DESC LIMIT 7")})
             if route == "export" and len(p) > 2 and p[2] in RES:
                 rows = listing(c, p[2], "", 1, 10**6)["rows"]; out = io.StringIO()
