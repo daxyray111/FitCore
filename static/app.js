@@ -36,7 +36,7 @@ function login(signup){
   me=null;
   const field=(n,l,t='text',x='')=>`<label>${l}<input name="${n}" type="${t}" required ${x}></label>`;
   root.innerHTML=`<form class="card login"><h1>FitCore</h1><p class="mut">Gym System · ${signup?'Create an account':'Admin sign in'}</p>
-  ${signup?field('name','Full name'):''}${field('username','Username','text','autocomplete="username"')}${field('password','Password','password',signup?'minlength="8" autocomplete="new-password"':'autocomplete="current-password"')}${signup?field('confirm','Confirm password','password','autocomplete="new-password"'):''}
+  ${signup?field('name','Full name'):''}${field('username','Username','text','autocomplete="username"')}${field('password','Password','password',signup?'autocomplete="new-password"':'autocomplete="current-password"')}${signup?field('confirm','Confirm password','password','autocomplete="new-password"'):''}
   <button class="btn">${signup?'Sign up':'Sign in'}</button><p class="mut" style="text-align:center;margin-top:14px">${signup?'Already have an account?':'No account?'} <button type="button" class="link" id="swap">${signup?'Sign in':'Sign up'}</button></p></form>`;
   $('#swap').onclick=()=>login(!signup);
   root.firstChild.onsubmit=async e=>{e.preventDefault();const v=Object.fromEntries(new FormData(e.target));
@@ -159,7 +159,7 @@ async function reports(){
 }
 function settings(){
   const s=me.settings, f=(k,l,t='text',v=s[k],x='')=>`<label>${l}<input name="${k}" type="${t}" value="${esc(v)}" ${x}></label>`;
-  $('#view').innerHTML=`<form class="card" style="max-width:480px;padding:20px;margin-top:16px">${f('gym_name','Gym name')}${f('max_capacity','Maximum people (gym capacity)','number')}${f('password','New password (leave empty to keep)','password','','minlength="8" autocomplete="new-password"')}<button class="btn">Save settings</button></form>`;
+  $('#view').innerHTML=`<form class="card" style="max-width:480px;padding:20px;margin-top:16px">${f('gym_name','Gym name')}${f('max_capacity','Maximum people (gym capacity)','number')}${f('password','New password (leave empty to keep)','password','','autocomplete="new-password"')}<button class="btn">Save settings</button></form>`;
   $('#view form').onsubmit=async e=>{e.preventDefault();await api('settings','PUT',Object.fromEntries(new FormData(e.target)));await start();toast('Settings saved')};
   accounts();
 }

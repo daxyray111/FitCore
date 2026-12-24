@@ -18,7 +18,7 @@ Sign in with your ADMIN_USERNAME (default **admin**) and the password from step 
 |---|---|
 | ADMIN_USERNAME | Admin sign-in name, used on first start only (default `admin`) |
 | ADMIN_NAME | Name shown on screen, used on first start only |
-| ADMIN_PASSWORD | Admin password, used only when the database is first created (8+ characters) |
+| ADMIN_PASSWORD | Admin password. A new or changed value is applied on the next start |
 | TZ | Your gym's time zone, so "today" is correct |
 | DEMO_DATA | `0` starts empty (plans only). Leave it out to get the sample gym |
 
