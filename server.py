@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """FitCore Gym System. Run: python server.py  ->  http://localhost:8000"""
-import contextlib, csv, hashlib, hmac, io, json, os, random, re, secrets, sqlite3, threading, traceback, datetime as dt
+import contextlib, csv, hashlib, hmac, io, json, os, random, re, secrets, sqlite3, sys, threading, time, traceback, datetime as dt
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DB = os.path.join(ROOT, "fitcore-live.db")
-SESSIONS = {}
+# On Railway the database lives on the attached volume so it survives redeploys.
+HOSTED = "RAILWAY_ENVIRONMENT" in os.environ
+DB = os.path.join(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or os.environ.get("DATA_DIR") or ROOT, "fitcore-live.db")
+SESSIONS = {}        # token -> (username, expiry)
+SESSION_SECONDS = 12 * 3600
+FAILS = {}           # client address -> recent failed sign-in times
 LOCK = threading.Lock()  # one write at a time, so IDs and duplicate checks stay correct
 
 # name: (label, [(column, label, type, options)])   type: text|number|date|select|member
@@ -64,6 +68,9 @@ def hash_pw(p, salt=None):
 
 def check_pw(p, h): return hmac.compare_digest(hash_pw(p, h.split("$")[0]), h)
 
+def admin_username():
+    return os.environ.get("ADMIN_USERNAME", "").strip().lower() or "admin"
+
 def init():
     if os.path.exists(DB): return
     random.seed(7); c = db(); T = dt.date.today(); D = dt.timedelta; M = T.replace(day=1)
@@ -74,7 +81,7 @@ def init():
         defs = ", ".join(f"{k} {'INTEGER' if t in ('number','member') else 'TEXT'}" for k, _, t, _ in cols)
         c.execute(f"CREATE TABLE {n}(id INTEGER PRIMARY KEY AUTOINCREMENT, {defs})")
     c.execute("ALTER TABLE members ADD last_activity TEXT")
-    c.execute("INSERT INTO users(username,name,password) VALUES('admin','Spencer',?)", (hash_pw("admin123"),))
+    c.execute("INSERT INTO users(username,name,password) VALUES(?,?,?)", (admin_username(), os.environ.get("ADMIN_NAME", "").strip() or "Spencer", hash_pw(os.environ.get("ADMIN_PASSWORD") or "admin123")))
     c.executemany("INSERT INTO settings VALUES(?,?)", {"gym_name":"FitCore","max_capacity":"440"}.items())
     def ins(t, *v):
         cols = [x[0] for x in RES[t][1]] + (["last_activity"] if t == "members" else [])
@@ -110,6 +117,8 @@ def init():
     for amt in [14000,14000,4000,4000,1500,1500,1500,1500,300]: ins("payments", random.choice(ids), amt, T.isoformat(), "Bank", "Pending")
     for d, n in [(T - D(1), 289), (T, 342)]:
         for m in random.sample(ids, n): ins("attendance", m, d.isoformat(), f"{random.choice([6,7,9,12,15,17,17,17,18,18,18,19,19,19] if d < T else range(min(6, dt.datetime.now().hour), dt.datetime.now().hour+1)):02d}:{random.randrange(60) if d < T else 0:02d}")
+    if os.environ.get("DEMO_DATA") == "0":
+        for t in ("members", "trainers", "programs", "enrolments", "payments", "equipment", "classes", "attendance"): c.execute(f"DELETE FROM {t}")
     c.commit(); c.close()
 
 def migrate():
@@ -213,10 +222,17 @@ def save(c, name, body, rid=None):
     return rid
 
 class H(BaseHTTPRequestHandler):
+    timeout = 30  # drop stalled connections
+
+    def client(self):
+        return (self.headers.get("X-Real-IP") if HOSTED else None) or self.client_address[0]
+
     def send(self, code, data, ctype="application/json", headers=()):
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(code)
-        for k, v in [("Content-Type", ctype), ("Content-Length", str(len(body))), *headers]: self.send_header(k, v)
+        safety = [("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-store")]
+        if HOSTED: safety.append(("Strict-Transport-Security", "max-age=31536000"))
+        for k, v in [("Content-Type", ctype), ("Content-Length", str(len(body))), *safety, *headers]: self.send_header(k, v)
         self.end_headers(); self.wfile.write(body)
 
     def token(self):
@@ -242,6 +258,7 @@ class H(BaseHTTPRequestHandler):
 
     def route(self):
         u = urlparse(self.path); p = u.path.strip("/").split("/"); qs = {k: v[0] for k, v in parse_qs(u.query).items()}; m = self.command
+        if p == ["health"]: return self.send(200, {"ok": 1})
         if p[0] != "api":
             name = {"": "index.html", "app.js": "app.js", "style.css": "style.css"}.get(u.path.strip("/"))
             if not name: return self.send(404, {"error": "Not found"})
@@ -254,12 +271,15 @@ class H(BaseHTTPRequestHandler):
             if route == "signup" and m == "POST":
                 signup(c, body); c.commit(); return self.send(200, {"ok": 1})
             if route == "login" and m == "POST":
+                ip = self.client(); recent = [t for t in FAILS.get(ip, []) if time.time() - t < 300]
+                if len(recent) >= 5: return self.send(429, {"error": "Too many attempts. Wait 5 minutes."})
                 r = q(c, "SELECT * FROM users WHERE username=?", str(body.get("username", "")).strip().lower())
-                if not r or not check_pw(str(body.get("password", "")), r[0]["password"]): return self.send(401, {"error": "Wrong username or password"})
+                if not r or not check_pw(str(body.get("password", "")), r[0]["password"]): FAILS[ip] = recent + [time.time()]; return self.send(401, {"error": "Wrong username or password"})
                 if not r[0]["approved"]: return self.send(403, {"error": "Your account is waiting for admin approval"})
-                sid = secrets.token_urlsafe(32); SESSIONS[sid] = r[0]["username"]
-                return self.send(200, {"ok": 1}, headers=[("Set-Cookie", f"sid={sid}; HttpOnly; SameSite=Strict; Path=/")])
-            user = SESSIONS.get(self.token())
+                sid = secrets.token_urlsafe(32); SESSIONS[sid] = (r[0]["username"], time.time() + SESSION_SECONDS); FAILS.pop(ip, None)
+                return self.send(200, {"ok": 1}, headers=[("Set-Cookie", f"sid={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}" + ("; Secure" if HOSTED else ""))])
+            user, until = SESSIONS.get(self.token(), (None, 0))
+            if until < time.time(): user = None
             if not user: return self.send(401, {"error": "Please sign in"})
             if route == "logout": SESSIONS.pop(self.token(), None); return self.send(200, {"ok": 1})
             if route == "me":
@@ -274,7 +294,7 @@ class H(BaseHTTPRequestHandler):
                 elif m == "DELETE":
                     if name == user: raise ValueError("You cannot remove your own account")
                     c.execute("DELETE FROM users WHERE username=?", (name,))
-                    for sid in [k for k, v in SESSIONS.items() if v == name]: SESSIONS.pop(sid, None)
+                    for sid in [k for k, v in SESSIONS.items() if v[0] == name]: SESSIONS.pop(sid, None)
                 c.commit(); return self.send(200, {"ok": 1})
             if route == "dashboard": return self.send(200, dashboard(c, 12 if qs.get("months") == "12" else 6))
             if route == "alerts":
@@ -328,6 +348,11 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
 if __name__ == "__main__":
+    if HOSTED and not os.path.exists(DB):
+        if not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"): sys.exit("Attach a Railway volume first, or your data will be lost on every deploy.")
+        if len(os.environ.get("ADMIN_PASSWORD", "")) < 8: sys.exit("Set the ADMIN_PASSWORD variable (8+ characters) before the first start.")
+    if not os.path.exists(DB) and not re.fullmatch(r"[a-z0-9_.]{3,30}", admin_username()):
+        sys.exit("ADMIN_USERNAME must be 3-30 letters, numbers, dots or underscores.")
     init(); migrate(); port = int(os.environ.get("PORT", 8000))
-    print(f"FitCore running at http://localhost:{port}  (login: admin / admin123)")
-    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+    print(f"FitCore running on port {port}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0" if HOSTED else "127.0.0.1", port), H).serve_forever()
